@@ -1,20 +1,30 @@
 name: build-baseline
 
-# 手动触发：编译未经修改的上游原厂内核，建立可复现基线。
-# 不自动发布，不自动 release（AGENTS.md §7）。
+# 编译 light 内核基线。
+#
+# 配置来源：ci/configs/light-baseline.config
+#   —— 从真机 /proc/config.gz 导出的完整 .config（5761 行），
+#      已含 "# CONFIG_MILLET is not set"，绕开未开源的 vendor/xiaomi。
+#
+# 见 docs/THIRD_PARTY_ANALYSIS.md 与 docs/VENDOR_ABI_VERIFICATION.md。
 on:
   workflow_dispatch:
     inputs:
-      defconfig_mode:
-        description: '配置方式：base = 仅 k6833v1_64_k419；merge = 叠加 light_defconfig'
+      config_source:
+        description: '配置来源'
         required: false
-        default: 'merge'
+        default: 'baseline'
         type: choice
         options:
-          - merge
-          - base
+          - baseline          # ci/configs/light-baseline.config（推荐）
+          - defconfig-merge   # k6833v1_64_k419 + light_defconfig（原厂方式，需关 MILLET）
       build_modules:
-        description: '同时编译内核模块'
+        description: '编译内核模块'
+        required: false
+        default: true
+        type: boolean
+      run_abi_check:
+        description: '编译后用 Module.symvers 与参考基线自检'
         required: false
         default: true
         type: boolean
@@ -22,11 +32,6 @@ on:
         description: '并行度（留空 = nproc）'
         required: false
         default: ''
-      disable_millet:
-        description: '关闭 CONFIG_MILLET（其实现 vendor/xiaomi 未开源，必开否则编译失败）'
-        required: false
-        default: true
-        type: boolean
 
 concurrency:
   group: build-baseline-${{ github.ref }}
@@ -35,15 +40,12 @@ concurrency:
 jobs:
   build:
     runs-on: ubuntu-22.04
-    timeout-minutes: 180
+    timeout-minutes: 240
 
     steps:
-      - name: Show runner info
+      - name: Runner info
         run: |
-          echo "runner: $(uname -a)"
-          echo "cpu:    $(nproc)"
-          free -h
-          df -h /
+          uname -a; nproc; free -h; df -h /
 
       - name: Install build dependencies
         run: |
@@ -51,8 +53,9 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             bc bison flex libssl-dev libelf-dev \
             cpio xz-utils rsync git curl ca-certificates \
-            python3 kmod \
-            binutils-aarch64-linux-gnu
+            python3 kmod xxd \
+            gcc-aarch64-linux-gnu gcc-arm-linux-gnueabi \
+            binutils-aarch64-linux-gnu binutils-arm-linux-gnueabi
 
       - name: Checkout kernel source
         uses: actions/checkout@v4
@@ -61,13 +64,13 @@ jobs:
           fetch-depth: 1
           path: kernel
 
-      - name: Record source provenance
+      - name: Record provenance
         working-directory: kernel
         run: |
           echo "commit: $(git rev-parse HEAD)"
           echo "branch: $(git rev-parse --abbrev-ref HEAD)"
           git log -1 --format='author: %an <%ae>%ndate:   %ad%nsubject: %s'
-          echo "file count: $(git ls-files | wc -l)"
+          echo "files:  $(git ls-files | wc -l)"
 
       - name: Install clang r383902
         run: |
@@ -75,8 +78,7 @@ jobs:
           URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android11-release/clang-r383902.tar.gz"
           mkdir -p "$HOME/tc"
           curl -fsSL "$URL" | tar -xz -C "$HOME/tc"
-          ls "$HOME/tc" | head -20
-          test -x "$HOME/tc/bin/clang" || { echo "clang not found"; ls -R "$HOME/tc" | head -50; exit 1; }
+          test -x "$HOME/tc/bin/clang" || { echo "clang missing"; ls -R "$HOME/tc" | head -40; exit 1; }
           echo "$HOME/tc/bin" >> "$GITHUB_PATH"
           echo "LD_LIBRARY_PATH=$HOME/tc/lib64" >> "$GITHUB_ENV"
 
@@ -84,78 +86,65 @@ jobs:
         run: |
           clang --version
           ld.lld --version
-          llvm-ar --version | head -2
-          aarch64-linux-gnu-elfedit --version | head -2 || true
-          echo "--- host tools ---"
+          echo "--- cross gcc ---"
+          aarch64-linux-gnu-gcc --version | head -1
+          arm-linux-gnueabi-gcc --version | head -1
+          echo "--- host ---"
           make --version | head -1
           bc --version | head -1
-          bison --version | head -1
-          flex --version | head -1
 
       - name: Configure kernel
         working-directory: kernel
         env:
-          DEFCONFIG_MODE: ${{ inputs.defconfig_mode }}
-          DISABLE_MILLET: ${{ inputs.disable_millet }}
+          CONFIG_SOURCE: ${{ inputs.config_source }}
         run: |
           set -euo pipefail
-          export ARCH=arm64
+          export ARCH=arm64 SUBARCH=arm64
           export CROSS_COMPILE=aarch64-linux-gnu-
+          export CLANG_TRIPLE=aarch64-linux-gnu-
+          export CROSS_COMPILE_COMPAT=arm-linux-gnueabi-
           export LLVM=1 LLVM_IAS=1
 
-          make O=out k6833v1_64_k419_defconfig
+          mkdir -p out
 
-          if [ "$DEFCONFIG_MODE" = "merge" ]; then
-            echo "::group::merge light_defconfig"
+          if [ "$CONFIG_SOURCE" = "baseline" ]; then
+            echo "::group::use ci/configs/light-baseline.config"
+            cp ci/configs/light-baseline.config out/.config
+            echo "config lines: $(grep -c '^CONFIG' out/.config)"
+            echo "::endgroup::"
+          else
+            echo "::group::defconfig merge (upstream method)"
+            make O=out k6833v1_64_k419_defconfig
             scripts/kconfig/merge_config.sh -m -O out out/.config \
               arch/arm64/configs/light_defconfig
-            echo "::endgroup::"
-          fi
-
-          # drivers/mihw/Makefile 引用 ../../../vendor/xiaomi/kernel_modules/mihw/
-          # 该目录在开源树中不存在，必须先关闭 CONFIG_MILLET 才能编译。
-          if [ "$DISABLE_MILLET" = "true" ]; then
-            echo "::group::disable MILLET (vendor/xiaomi not open-sourced)"
             printf '\n%s\n' '# CONFIG_MILLET is not set' >> out/.config
             echo "::endgroup::"
           fi
 
           make O=out olddefconfig
 
-          echo "::group::key config values"
-          grep -E '^CONFIG_(ARCH_MTK_PROJECT|MACH_MT6833|ARCH_MEDIATEK|LTO_CLANG|THINLTO|CFI_CLANG|MODULES|IKHEADERS|PREEMPT|MILLET|MIHW|LOCALVERSION[A-Z_]*)=' out/.config || true
-          grep -E '^# CONFIG_MILLET is not set' out/.config || true
+          echo "::group::resolved key config"
+          grep -E '^CONFIG_(ARM64|SMP|ARCH_MEDIATEK|MACH_MT6833|ARCH_MTK_PROJECT|MTK_PLATFORM|MODULES|MODVERSIONS|LTO_CLANG|THINLTO|CFI_CLANG|MIHW|LOCALVERSION)=' out/.config || true
+          grep -E '^# CONFIG_(MILLET|MODULE_SIG) is not set' out/.config || true
           echo "::endgroup::"
 
       - name: Validate configuration
         working-directory: kernel
-        env:
-          DISABLE_MILLET: ${{ inputs.disable_millet }}
         run: |
           set -euo pipefail
-          echo "--- architecture sanity ---"
-          grep -q '^CONFIG_ARM64=y' out/.config || { echo "FAIL: ARM64 not enabled"; exit 1; }
-          grep -q '^CONFIG_SMP=y' out/.config || { echo "FAIL: SMP not enabled"; exit 1; }
-          grep -q '^CONFIG_ARCH_MEDIATEK=y' out/.config || { echo "FAIL: ARCH_MEDIATEK missing"; exit 1; }
-          grep -q '^CONFIG_MACH_MT6833=y' out/.config || { echo "FAIL: MACH_MT6833 missing"; exit 1; }
-
-          echo "--- vendor/xiaomi guard ---"
-          if [ "$DISABLE_MILLET" = "true" ]; then
-            grep -q '^# CONFIG_MILLET is not set' out/.config \
-              || { echo "FAIL: MILLET still enabled; vendor/xiaomi is missing"; exit 1; }
-            [ ! -d vendor/xiaomi ] && echo "confirmed: vendor/xiaomi absent, MILLET correctly disabled"
-          else
-            echo "WARN: MILLET enabled but vendor/xiaomi does not exist -> build will fail"
-          fi
-
-          echo "--- LTO/CFI (clang+lld required) ---"
-          grep -E '^CONFIG_(LTO_CLANG|THINLTO|CFI_CLANG)=y' out/.config || echo "WARN: LTO/CFI not all enabled"
-
-          echo "--- project identity ---"
-          grep -E '^CONFIG_ARCH_MTK_PROJECT=' out/.config || echo "WARN: ARCH_MTK_PROJECT unset"
-
-          echo "--- modules ---"
-          grep -E '^CONFIG_MODULES=' out/.config || echo "WARN: MODULES unset"
+          fail=0
+          check() { grep -q "$1" out/.config || { echo "FAIL: $2"; fail=1; }; }
+          check '^CONFIG_ARM64=y'            'ARM64 not enabled'
+          check '^CONFIG_SMP=y'              'SMP not enabled'
+          check '^CONFIG_ARCH_MEDIATEK=y'    'ARCH_MEDIATEK missing'
+          check '^CONFIG_MACH_MT6833=y'      'MACH_MT6833 missing'
+          check '^CONFIG_MODVERSIONS=y'      'MODVERSIONS missing (ABI check would be meaningless)'
+          check '^# CONFIG_MILLET is not set' 'MILLET must be off (vendor/xiaomi absent)'
+          [ -d vendor/xiaomi ] && { echo "note: vendor/xiaomi present"; } || echo "confirmed: vendor/xiaomi absent"
+          check '^CONFIG_LOCALVERSION='      'LOCALVERSION unset'
+          echo "--- LTO/CFI ---"
+          grep -E '^CONFIG_(LTO_CLANG|THINLTO|CFI_CLANG)=y' out/.config || echo "WARN: LTO/CFI partial"
+          exit $fail
 
       - name: Build kernel
         working-directory: kernel
@@ -164,60 +153,107 @@ jobs:
           JOBS: ${{ inputs.jobs }}
         run: |
           set -euo pipefail
-          export ARCH=arm64
+          export ARCH=arm64 SUBARCH=arm64
           export CROSS_COMPILE=aarch64-linux-gnu-
+          export CLANG_TRIPLE=aarch64-linux-gnu-
+          export CROSS_COMPILE_COMPAT=arm-linux-gnueabi-
           export LLVM=1 LLVM_IAS=1
           J="${JOBS:-$(nproc)}"
-          echo "building with -j$J"
-
           TARGETS="Image.gz"
-          if [ "$BUILD_MODULES" = "true" ]; then
-            TARGETS="$TARGETS modules"
-          fi
-          echo "targets: $TARGETS"
-
-          set -o pipefail
+          [ "$BUILD_MODULES" = "true" ] && TARGETS="$TARGETS modules"
+          echo "targets: $TARGETS  jobs: $J"
           make O=out -j"$J" $TARGETS 2>&1 | tee build.log
 
-      - name: Collect artifacts info
+      - name: Collect artifact info
+        if: always()
         working-directory: kernel
         run: |
-          echo "--- sizes ---" | tee artifacts-info.txt
-          for f in out/arch/arm64/boot/Image.gz out/arch/arm64/boot/Image out/vmlinux out/System.map; do
-            [ -f "$f" ] && printf '%-40s %12s bytes\n' "$f" "$(stat -c%s "$f")" | tee -a artifacts-info.txt
-          done
-          echo "--- modules ---" | tee -a artifacts-info.txt
-          find out -name '*.ko' | wc -l | tee -a artifacts-info.txt
-          echo "--- vermagic ---" | tee -a artifacts-info.txt
-          strings out/vmlinux 2>/dev/null | grep -m3 '4\.19\.' | tee -a artifacts-info.txt || true
-          echo "--- warnings ---" | tee -a artifacts-info.txt
-          grep -c 'warning:' build.log | tee -a artifacts-info.txt || true
-          echo "--- errors ---" | tee -a artifacts-info.txt
-          grep -c 'error:' build.log | tee -a artifacts-info.txt || true
+          {
+            echo "=== sizes ==="
+            for f in out/arch/arm64/boot/Image.gz out/arch/arm64/boot/Image \
+                     out/vmlinux out/System.map out/Module.symvers; do
+              [ -f "$f" ] && printf '%-42s %12s\n' "$f" "$(stat -c%s "$f")"
+            done
+            echo "=== modules ==="
+            echo "ko count: $(find out -name '*.ko' 2>/dev/null | wc -l)"
+            echo "=== vermagic ==="
+            [ -f out/vmlinux ] && strings -a out/vmlinux | grep -m3 '4\.19\.' || true
+            echo "=== warnings/errors ==="
+            [ -f build.log ] && {
+              echo "warnings: $(grep -c 'warning:' build.log || true)"
+              echo "errors:   $(grep -c 'error:'   build.log || true)"
+            }
+            echo "=== exported symbols ==="
+            [ -f out/Module.symvers ] && wc -l < out/Module.symvers || true
+          } 2>&1 | tee artifacts-info.txt
 
-      - name: Upload kernel artifacts
+      - name: Compare Module.symvers with reference baseline
+        if: inputs.run_abi_check && inputs.build_modules
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          if [ ! -f out/Module.symvers ]; then
+            echo "no Module.symvers produced"; exit 0
+          fi
+          echo "--- our exported symbols ---"
+          wc -l out/Module.symvers
+          echo "--- reference baseline ---"
+          wc -l ci/configs/light-baseline.Module.symvers
+
+          # Compare CRCs of symbols exported by BOTH, symbol by symbol.
+          # A non-zero difference means our build is not source/config identical
+          # to the verified reference; investigate before trusting the image.
+          python3 - <<'PY' | tee symvers-compare.txt
+          ref = {}
+          for line in open('ci/configs/light-baseline.Module.symvers'):
+              p = line.rstrip('\n').split('\t')
+              if len(p) >= 2:
+                  ref[p[1]] = p[0].lower()
+          ours = {}
+          for line in open('out/Module.symvers'):
+              p = line.rstrip('\n').split('\t')
+              if len(p) >= 2:
+                  ours[p[1]] = p[0].lower()
+
+          both = set(ref) & set(ours)
+          only_ref = set(ref) - set(ours)
+          only_ours = set(ours) - set(ref)
+          mismatch = sorted(s for s in both if ref[s] != ours[s])
+
+          print(f"REF_SYMBOLS={len(ref)}")
+          print(f"OUR_SYMBOLS={len(ours)}")
+          print(f"SHARED={len(both)}")
+          print(f"ONLY_IN_REFERENCE={len(only_ref)}")
+          print(f"ONLY_IN_OURS={len(only_ours)}")
+          print(f"CRC_MISMATCH={len(mismatch)}")
+          for s in mismatch[:40]:
+              print(f"  MISMATCH\t{s}\tref={ref[s]}\tours={ours[s]}")
+          if len(mismatch) > 40:
+              print(f"  ... and {len(mismatch)-40} more")
+          for s in sorted(only_ref)[:20]:
+              print(f"  ONLY_REF\t{s}")
+          if len(only_ref) > 20:
+              print(f"  ... and {len(only_ref)-20} more missing symbols")
+          PY
+
+          echo "note: differences are expected if the source commit or config"
+          echo "      differs from the reference. They are not automatically fatal,"
+          echo "      but they MUST be explained before flashing anything."
+
+      - name: Upload artifacts
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: kernel-baseline-${{ github.sha }}-${{ inputs.defconfig_mode }}
+          name: light-baseline-${{ github.sha }}
           retention-days: 14
-          if-no-files-found: error
+          if-no-files-found: warn
           path: |
             kernel/out/arch/arm64/boot/Image.gz
             kernel/out/arch/arm64/boot/Image
             kernel/out/System.map
             kernel/out/.config
-            kernel/out/include/config/auto.conf
+            kernel/out/Module.symvers
             kernel/out/modules.order
             kernel/build.log
             kernel/artifacts-info.txt
-
-      - name: Upload full log on failure
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: build-log-failed-${{ github.sha }}
-          retention-days: 7
-          if-no-files-found: ignore
-          path: |
-            kernel/build.log
-            kernel/out/.config
+            kernel/symvers-compare.txt
