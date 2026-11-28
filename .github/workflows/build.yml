@@ -1,0 +1,196 @@
+name: build-baseline
+
+# 手动触发：编译未经修改的上游原厂内核，建立可复现基线。
+# 不自动发布，不自动 release（AGENTS.md §7）。
+on:
+  workflow_dispatch:
+    inputs:
+      defconfig_mode:
+        description: '配置方式：base = 仅 k6833v1_64_k419；merge = 叠加 light_defconfig'
+        required: false
+        default: 'merge'
+        type: choice
+        options:
+          - merge
+          - base
+      build_modules:
+        description: '同时编译内核模块'
+        required: false
+        default: true
+        type: boolean
+      jobs:
+        description: '并行度（留空 = nproc）'
+        required: false
+        default: ''
+
+concurrency:
+  group: build-baseline-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+
+    steps:
+      - name: Show runner info
+        run: |
+          echo "runner: $(uname -a)"
+          echo "cpu:    $(nproc)"
+          free -h
+          df -h /
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex libssl-dev libelf-dev \
+            cpio xz-utils rsync git curl ca-certificates \
+            python3 kmod \
+            binutils-aarch64-linux-gnu
+
+      - name: Checkout kernel source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 1
+          path: kernel
+
+      - name: Record source provenance
+        working-directory: kernel
+        run: |
+          echo "commit: $(git rev-parse HEAD)"
+          echo "branch: $(git rev-parse --abbrev-ref HEAD)"
+          git log -1 --format='author: %an <%ae>%ndate:   %ad%nsubject: %s'
+          echo "file count: $(git ls-files | wc -l)"
+
+      - name: Install clang r383902
+        run: |
+          set -euo pipefail
+          URL="https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android11-release/clang-r383902.tar.gz"
+          mkdir -p "$HOME/tc"
+          curl -fsSL "$URL" | tar -xz -C "$HOME/tc"
+          ls "$HOME/tc" | head -20
+          test -x "$HOME/tc/bin/clang" || { echo "clang not found"; ls -R "$HOME/tc" | head -50; exit 1; }
+          echo "$HOME/tc/bin" >> "$GITHUB_PATH"
+          echo "LD_LIBRARY_PATH=$HOME/tc/lib64" >> "$GITHUB_ENV"
+
+      - name: Verify toolchain
+        run: |
+          clang --version
+          ld.lld --version
+          llvm-ar --version | head -2
+          aarch64-linux-gnu-elfedit --version | head -2 || true
+          echo "--- host tools ---"
+          make --version | head -1
+          bc --version | head -1
+          bison --version | head -1
+          flex --version | head -1
+
+      - name: Configure kernel
+        working-directory: kernel
+        env:
+          DEFCONFIG_MODE: ${{ inputs.defconfig_mode }}
+        run: |
+          set -euo pipefail
+          export ARCH=arm64
+          export CROSS_COMPILE=aarch64-linux-gnu-
+          export LLVM=1 LLVM_IAS=1
+
+          make O=out k6833v1_64_k419_defconfig
+
+          if [ "$DEFCONFIG_MODE" = "merge" ]; then
+            echo "::group::merge light_defconfig"
+            scripts/kconfig/merge_config.sh -m -O out out/.config \
+              arch/arm64/configs/light_defconfig
+            echo "::endgroup::"
+            make O=out olddefconfig
+          fi
+
+          echo "::group::key config values"
+          grep -E '^CONFIG_(ARCH_MTK_PROJECT|MACH_MT6833|ARCH_MEDIATEK|LTO_CLANG|THINLTO|CFI_CLANG|MODULES|IKHEADERS|PREEMPT|LOCALVERSION[A-Z_]*)=' out/.config || true
+          echo "::endgroup::"
+
+      - name: Validate configuration
+        working-directory: kernel
+        run: |
+          set -euo pipefail
+          echo "--- architecture sanity ---"
+          grep -q '^CONFIG_ARM64=y' out/.config || { echo "FAIL: ARM64 not enabled"; exit 1; }
+          grep -q '^CONFIG_SMP=y' out/.config || { echo "FAIL: SMP not enabled"; exit 1; }
+          grep -q '^CONFIG_ARCH_MEDIATEK=y' out/.config || { echo "FAIL: ARCH_MEDIATEK missing"; exit 1; }
+          grep -q '^CONFIG_MACH_MT6833=y' out/.config || { echo "FAIL: MACH_MT6833 missing"; exit 1; }
+
+          echo "--- LTO/CFI (clang+lld required) ---"
+          grep -E '^CONFIG_(LTO_CLANG|THINLTO|CFI_CLANG)=y' out/.config || echo "WARN: LTO/CFI not all enabled"
+
+          echo "--- project identity ---"
+          grep -E '^CONFIG_ARCH_MTK_PROJECT=' out/.config || echo "WARN: ARCH_MTK_PROJECT unset"
+
+          echo "--- modules ---"
+          grep -E '^CONFIG_MODULES=' out/.config || echo "WARN: MODULES unset"
+
+      - name: Build kernel
+        working-directory: kernel
+        env:
+          BUILD_MODULES: ${{ inputs.build_modules }}
+          JOBS: ${{ inputs.jobs }}
+        run: |
+          set -euo pipefail
+          export ARCH=arm64
+          export CROSS_COMPILE=aarch64-linux-gnu-
+          export LLVM=1 LLVM_IAS=1
+          J="${JOBS:-$(nproc)}"
+          echo "building with -j$J"
+
+          TARGETS="Image.gz"
+          if [ "$BUILD_MODULES" = "true" ]; then
+            TARGETS="$TARGETS modules"
+          fi
+          echo "targets: $TARGETS"
+
+          set -o pipefail
+          make O=out -j"$J" $TARGETS 2>&1 | tee build.log
+
+      - name: Collect artifacts info
+        working-directory: kernel
+        run: |
+          echo "--- sizes ---" | tee artifacts-info.txt
+          for f in out/arch/arm64/boot/Image.gz out/arch/arm64/boot/Image out/vmlinux out/System.map; do
+            [ -f "$f" ] && printf '%-40s %12s bytes\n' "$f" "$(stat -c%s "$f")" | tee -a artifacts-info.txt
+          done
+          echo "--- modules ---" | tee -a artifacts-info.txt
+          find out -name '*.ko' | wc -l | tee -a artifacts-info.txt
+          echo "--- vermagic ---" | tee -a artifacts-info.txt
+          strings out/vmlinux 2>/dev/null | grep -m3 '4\.19\.' | tee -a artifacts-info.txt || true
+          echo "--- warnings ---" | tee -a artifacts-info.txt
+          grep -c 'warning:' build.log | tee -a artifacts-info.txt || true
+          echo "--- errors ---" | tee -a artifacts-info.txt
+          grep -c 'error:' build.log | tee -a artifacts-info.txt || true
+
+      - name: Upload kernel artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-baseline-${{ github.sha }}-${{ inputs.defconfig_mode }}
+          retention-days: 14
+          if-no-files-found: error
+          path: |
+            kernel/out/arch/arm64/boot/Image.gz
+            kernel/out/arch/arm64/boot/Image
+            kernel/out/System.map
+            kernel/out/.config
+            kernel/out/include/config/auto.conf
+            kernel/out/modules.order
+            kernel/build.log
+            kernel/artifacts-info.txt
+
+      - name: Upload full log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-failed-${{ github.sha }}
+          retention-days: 7
+          if-no-files-found: ignore
+          path: |
+            kernel/build.log
+            kernel/out/.config
