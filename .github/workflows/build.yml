@@ -22,6 +22,11 @@ on:
         description: '并行度（留空 = nproc）'
         required: false
         default: ''
+      disable_millet:
+        description: '关闭 CONFIG_MILLET（其实现 vendor/xiaomi 未开源，必开否则编译失败）'
+        required: false
+        default: true
+        type: boolean
 
 concurrency:
   group: build-baseline-${{ github.ref }}
@@ -91,6 +96,7 @@ jobs:
         working-directory: kernel
         env:
           DEFCONFIG_MODE: ${{ inputs.defconfig_mode }}
+          DISABLE_MILLET: ${{ inputs.disable_millet }}
         run: |
           set -euo pipefail
           export ARCH=arm64
@@ -104,15 +110,27 @@ jobs:
             scripts/kconfig/merge_config.sh -m -O out out/.config \
               arch/arm64/configs/light_defconfig
             echo "::endgroup::"
-            make O=out olddefconfig
           fi
 
+          # drivers/mihw/Makefile 引用 ../../../vendor/xiaomi/kernel_modules/mihw/
+          # 该目录在开源树中不存在，必须先关闭 CONFIG_MILLET 才能编译。
+          if [ "$DISABLE_MILLET" = "true" ]; then
+            echo "::group::disable MILLET (vendor/xiaomi not open-sourced)"
+            printf '\n%s\n' '# CONFIG_MILLET is not set' >> out/.config
+            echo "::endgroup::"
+          fi
+
+          make O=out olddefconfig
+
           echo "::group::key config values"
-          grep -E '^CONFIG_(ARCH_MTK_PROJECT|MACH_MT6833|ARCH_MEDIATEK|LTO_CLANG|THINLTO|CFI_CLANG|MODULES|IKHEADERS|PREEMPT|LOCALVERSION[A-Z_]*)=' out/.config || true
+          grep -E '^CONFIG_(ARCH_MTK_PROJECT|MACH_MT6833|ARCH_MEDIATEK|LTO_CLANG|THINLTO|CFI_CLANG|MODULES|IKHEADERS|PREEMPT|MILLET|MIHW|LOCALVERSION[A-Z_]*)=' out/.config || true
+          grep -E '^# CONFIG_MILLET is not set' out/.config || true
           echo "::endgroup::"
 
       - name: Validate configuration
         working-directory: kernel
+        env:
+          DISABLE_MILLET: ${{ inputs.disable_millet }}
         run: |
           set -euo pipefail
           echo "--- architecture sanity ---"
@@ -120,6 +138,15 @@ jobs:
           grep -q '^CONFIG_SMP=y' out/.config || { echo "FAIL: SMP not enabled"; exit 1; }
           grep -q '^CONFIG_ARCH_MEDIATEK=y' out/.config || { echo "FAIL: ARCH_MEDIATEK missing"; exit 1; }
           grep -q '^CONFIG_MACH_MT6833=y' out/.config || { echo "FAIL: MACH_MT6833 missing"; exit 1; }
+
+          echo "--- vendor/xiaomi guard ---"
+          if [ "$DISABLE_MILLET" = "true" ]; then
+            grep -q '^# CONFIG_MILLET is not set' out/.config \
+              || { echo "FAIL: MILLET still enabled; vendor/xiaomi is missing"; exit 1; }
+            [ ! -d vendor/xiaomi ] && echo "confirmed: vendor/xiaomi absent, MILLET correctly disabled"
+          else
+            echo "WARN: MILLET enabled but vendor/xiaomi does not exist -> build will fail"
+          fi
 
           echo "--- LTO/CFI (clang+lld required) ---"
           grep -E '^CONFIG_(LTO_CLANG|THINLTO|CFI_CLANG)=y' out/.config || echo "WARN: LTO/CFI not all enabled"
