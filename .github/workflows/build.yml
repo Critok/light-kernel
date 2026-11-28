@@ -247,6 +247,8 @@ jobs:
           name: light-baseline-${{ github.sha }}
           retention-days: 14
           if-no-files-found: warn
+          # out/.config starts with a dot; without this it is silently skipped.
+          include-hidden-files: true
           path: |
             kernel/out/arch/arm64/boot/Image.gz
             kernel/out/arch/arm64/boot/Image
